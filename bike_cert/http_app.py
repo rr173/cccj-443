@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .db import ApiError, Store
 from .warranty import WarrantyService
+from .appointment import AppointmentService
 
 
 def _match(pattern: str, path: str) -> dict[str, str] | None:
@@ -63,6 +64,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"status": "ok"})
 
             w: WarrantyService = self.server.warranty  # type: ignore[attr-defined]
+            ap: AppointmentService = self.server.appointment  # type: ignore[attr-defined]
 
             m = _match("/work-orders/{wid}/events", path)
             if m:
@@ -130,6 +132,22 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 return self._send(200, store.list_declarations(m["bid"]))
 
+            # 备件保供预约
+            if path == "/repair/kits":
+                return self._send(200, ap.list_kits(q.get("model_id")))
+
+            m = _match("/repair/kits/{kid}", path)
+            if m:
+                return self._send(200, ap.get_kit(m["kid"]))
+
+            if path == "/repair/appointments":
+                return self._send(200, ap.list_appointments(
+                    q.get("bike_id"), q.get("dealer_id"), q.get("status")))
+
+            m = _match("/repair/appointments/{aid}", path)
+            if m:
+                return self._send(200, ap.get_appointment(m["aid"]))
+
             raise ApiError(404, "not_found", f"无此路径: {path}")
         except ApiError as e:
             self._send(e.status, e.to_dict())
@@ -143,6 +161,7 @@ class Handler(BaseHTTPRequestHandler):
             path = urlparse(self.path).path
             store: Store = self.server.store  # type: ignore[attr-defined]
             w: WarrantyService = self.server.warranty  # type: ignore[attr-defined]
+            ap: AppointmentService = self.server.appointment  # type: ignore[attr-defined]
             data = self._body()
 
             routes = {
@@ -164,6 +183,10 @@ class Handler(BaseHTTPRequestHandler):
                     lambda: w.register_group_rule(data),
                 "/warranty/claims": lambda: w.submit_claim(data),
                 "/warranty/statements": lambda: w.issue_statement(data),
+                # 备件保供预约
+                "/repair/kits": lambda: ap.register_kit(data),
+                "/repair/appointments":
+                    lambda: ap.confirm_appointment(data),
             }
             if path in routes:
                 result = routes[path]()
@@ -200,6 +223,22 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 return self._send(200, store.scrap_bike(m["bike_id"]))
 
+            m = _match("/repair/appointments/{aid}/{action}", path)
+            if m:
+                action = m["action"]
+                # 显式取字符串, 避免任何路由匹配产物被当作参数整体传入
+                aid = str(m["aid"])
+                if action == "pick":
+                    result = ap.pick_parts(aid, data)
+                elif action == "cancel":
+                    result = ap.cancel_appointment(aid, data)
+                elif action == "complete":
+                    result = ap.complete_appointment(aid, data)
+                else:
+                    raise ApiError(404, "not_found",
+                                   f"未知预约动作: {action}")
+                return self._send(200, result)
+
             raise ApiError(404, "not_found", f"无此路径: {path}")
         except ApiError as e:
             self._send(e.status, e.to_dict())
@@ -211,6 +250,7 @@ def build_server(db_path: str, port: int = 0) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.store = Store(db_path)  # type: ignore[attr-defined]
     server.warranty = WarrantyService(server.store)  # type: ignore[attr-defined]
+    server.appointment = AppointmentService(server.store)  # type: ignore[attr-defined]
     return server
 
 

@@ -200,6 +200,9 @@ class Store:
     def __init__(self, path: str):
         self.path = path
         self.lock = threading.RLock()
+        # 备件保供预约守卫(AppointmentService 构造时注册)。为 None 时
+        # 既有拆装/关单/报废入口行为与原实现完全一致。
+        self.repair_guard = None
         self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -485,11 +488,18 @@ class Store:
 
     def close_work_order(self, work_order_id: str) -> dict:
         with self.lock:
-            self._require("work_orders", work_order_id)
-            self.conn.execute(
-                "UPDATE work_orders SET status='closed' WHERE id=?",
-                (work_order_id,))
-            self.conn.commit()
+            try:
+                self._require("work_orders", work_order_id)
+                if self.repair_guard is not None:
+                    # 已领料预约绑定的工单在完工前不得经原入口关闭
+                    self.repair_guard.guard_close_work_order(work_order_id)
+                self.conn.execute(
+                    "UPDATE work_orders SET status='closed' WHERE id=?",
+                    (work_order_id,))
+                self.conn.commit()
+            except ApiError:
+                self.conn.rollback()
+                raise
         return {"id": work_order_id, "status": "closed"}
 
     # ------------------------------------------------------------- 取用/拆换
@@ -531,6 +541,21 @@ class Store:
         return rows
 
     def report_event(self, data: dict) -> dict:
+        with self.lock:
+            try:
+                bike_id = self._report_event_core(data)
+                self.conn.commit()
+            except ApiError:
+                self.conn.rollback()
+                raise
+            return self.bike_detail(bike_id)
+
+    def _report_event_core(self, data: dict, *, bypass_guard: bool = False) -> str:
+        """拆装领域规则本体; 不提交事务, 返回 bike_id。
+
+        保修/预约等上层服务可在自身事务内复用本方法(bypass_guard=True
+        时跳过预约守卫, 因为调用方就是预约流程本身)。调用方负责 commit。
+        """
         bike_id = data.get("bike_id")
         serial = data.get("serial")
         position = data.get("position")
@@ -542,114 +567,120 @@ class Store:
         is_backfill = 1 if event_time < recorded_at else 0
         if event_type not in ("install", "uninstall"):
             raise ApiError(400, "bad_event", "event_type 仅支持 install/uninstall")
-        with self.lock:
-            bike = self._require("bikes", bike_id)
-            srow = self._require("serials", serial, key="serial")
-            if bike["status"] == "scrapped":
-                raise ApiError(409, "bike_scrapped", "整车已报废, 禁止操作")
-            # 款型部位校验
-            mpos = self._get(
-                "SELECT * FROM model_positions WHERE model_id=? AND position=?",
-                (bike["model_id"], position))
-            if mpos is None:
-                raise ApiError(400, "bad_position",
-                               f"款型不存在部位 {position}")
-            active = self._active_serials_on_bike(bike_id)
+        guard = None if bypass_guard else self.repair_guard
+        bike = self._require("bikes", bike_id)
+        srow = self._require("serials", serial, key="serial")
+        if bike["status"] == "scrapped":
+            raise ApiError(409, "bike_scrapped", "整车已报废, 禁止操作")
+        # 款型部位校验
+        mpos = self._get(
+            "SELECT * FROM model_positions WHERE model_id=? AND position=?",
+            (bike["model_id"], position))
+        if mpos is None:
+            raise ApiError(400, "bad_position",
+                           f"款型不存在部位 {position}")
+        if guard is not None:
+            # 预约承诺保护: 未结束预约覆盖的部位禁止私自拆装;
+            # 已被预约占用(hold)的实物不得另作他用。
+            guard.guard_event(bike_id, position, serial, event_type)
+        active = self._active_serials_on_bike(bike_id)
 
-            # 离线补报: 必须有当时有效工单
-            wo = None
-            if is_backfill:
-                if not work_order_id:
-                    raise ApiError(400, "work_order_required",
-                                   "离线补报换件必须提供有效工单")
-                wo = self._require("work_orders", work_order_id)
-                if wo["bike_id"] != bike_id:
-                    raise ApiError(400, "work_order_mismatch",
-                                   "工单不属于该车辆")
-                if wo["status"] != "open":
-                    raise ApiError(409, "work_order_closed", "工单已关闭")
-                if not (wo["valid_from"] <= event_time <= wo["valid_until"]):
-                    raise ApiError(409, "work_order_not_effective",
-                                   "动作时间不在工单有效期内")
+        # 离线补报: 必须有当时有效工单
+        wo = None
+        if is_backfill:
+            if not work_order_id:
+                raise ApiError(400, "work_order_required",
+                               "离线补报换件必须提供有效工单")
+            wo = self._require("work_orders", work_order_id)
+            if wo["bike_id"] != bike_id:
+                raise ApiError(400, "work_order_mismatch",
+                               "工单不属于该车辆")
+            if wo["status"] != "open":
+                raise ApiError(409, "work_order_closed", "工单已关闭")
+            if not (wo["valid_from"] <= event_time <= wo["valid_until"]):
+                raise ApiError(409, "work_order_not_effective",
+                               "动作时间不在工单有效期内")
 
-            if event_type == "install":
-                if srow["status"] == "scrapped":
-                    raise ApiError(409, "serial_scrapped",
-                                   "该序列号已报废, 不可继续使用")
-                # 序列号不能同时装在两辆车 (当前快照 + 补报历史时间窗双重检查)
-                if serial in active:
-                    raise ApiError(409, "already_on_bike",
-                                   "该序列号已装在本车, 需先拆下")
-                if self._get(
-                        "SELECT 1 FROM install_events WHERE serial=? "
-                        "AND active=1 AND event_type='install'",
-                        (serial,)) is not None:
-                    raise ApiError(409, "serial_mounted_elsewhere",
-                                   "该序列号当前装在另一辆车上, 不得重复安装")
-                overlaps = self._overlap_serials(
-                    serial, event_time, bool(is_backfill), bike_id)
-                if overlaps:
-                    raise ApiError(
-                        409, "serial_double_mounted",
-                        "补报时间点该序列号正装在其他车上, 序列号不得同时装两辆车")
-                # 非合装部位只允许一个在装件
-                if not mpos["allows_combined"]:
-                    occupied = self.conn.execute(
-                        "SELECT serial FROM install_events "
-                        "WHERE bike_id=? AND position=? AND active=1 "
-                        "AND event_type='install'",
-                        (bike_id, position)).fetchall()
-                    if occupied:
-                        raise ApiError(409, "position_taken",
-                                       f"部位 {position} 不允许合装且已有件 "
-                                       f"{occupied[0]['serial']}, 请先拆下")
+        if event_type == "install":
+            if srow["status"] == "scrapped":
+                raise ApiError(409, "serial_scrapped",
+                               "该序列号已报废, 不可继续使用")
+            # 序列号不能同时装在两辆车 (当前快照 + 补报历史时间窗双重检查)
+            if serial in active:
+                raise ApiError(409, "already_on_bike",
+                               "该序列号已装在本车, 需先拆下")
+            if self._get(
+                    "SELECT 1 FROM install_events WHERE serial=? "
+                    "AND active=1 AND event_type='install'",
+                    (serial,)) is not None:
+                raise ApiError(409, "serial_mounted_elsewhere",
+                               "该序列号当前装在另一辆车上, 不得重复安装")
+            overlaps = self._overlap_serials(
+                serial, event_time, bool(is_backfill), bike_id)
+            if overlaps:
+                raise ApiError(
+                    409, "serial_double_mounted",
+                    "补报时间点该序列号正装在其他车上, 序列号不得同时装两辆车")
+            # 非合装部位只允许一个在装件
+            if not mpos["allows_combined"]:
+                occupied = self.conn.execute(
+                    "SELECT serial FROM install_events "
+                    "WHERE bike_id=? AND position=? AND active=1 "
+                    "AND event_type='install'",
+                    (bike_id, position)).fetchall()
+                if occupied:
+                    raise ApiError(409, "position_taken",
+                                   f"部位 {position} 不允许合装且已有件 "
+                                   f"{occupied[0]['serial']}, 请先拆下")
 
-                eid = new_id()
-                self.conn.execute(
-                    """INSERT INTO install_events
-                       (id, bike_id, serial, position, event_type, event_time,
-                        recorded_at, is_backfill, work_order_id, active)
-                       VALUES (?,?,?,?,?,?,?,?,?,1)""",
-                    (eid, bike_id, serial, position, "install", event_time,
-                     recorded_at, is_backfill, work_order_id))
-                self.conn.execute(
-                    "UPDATE serials SET status='installed' WHERE serial=?",
-                    (serial,))
-                self._bind_on_first_take(serial, event_time)
-            else:  # uninstall —— 送修拆下, 序列号回库可再用于另一辆
-                if serial not in active:
-                    raise ApiError(409, "not_on_bike",
-                                   "该序列号当前不在本车上")
-                cur = self._get(
-                    "SELECT * FROM install_events WHERE serial=? AND active=1 "
-                    "AND event_type='install'", (serial,))
-                if event_time < cur["event_time"]:
-                    raise ApiError(400, "bad_time",
-                                   "拆下时间不得早于其安装时间")
-                eid = new_id()
-                self.conn.execute(
-                    """INSERT INTO install_events
-                       (id, bike_id, serial, position, event_type, event_time,
-                        recorded_at, is_backfill, work_order_id, active)
-                       VALUES (?,?,?,?,?,?,?,?,?,1)""",
-                    (eid, bike_id, serial, position, "uninstall", event_time,
-                     recorded_at, is_backfill, work_order_id))
-                # 关闭对应安装记录的 active 标记, 释放序列号
-                self.conn.execute(
-                    "UPDATE install_events SET active=0 WHERE id=?",
-                    (cur["id"],))
-                self.conn.execute(
-                    "UPDATE serials SET status='in_stock' WHERE serial=?",
-                    (serial,))
+            eid = new_id()
+            self.conn.execute(
+                """INSERT INTO install_events
+                   (id, bike_id, serial, position, event_type, event_time,
+                    recorded_at, is_backfill, work_order_id, active)
+                   VALUES (?,?,?,?,?,?,?,?,?,1)""",
+                (eid, bike_id, serial, position, "install", event_time,
+                 recorded_at, is_backfill, work_order_id))
+            self.conn.execute(
+                "UPDATE serials SET status='installed' WHERE serial=?",
+                (serial,))
+            self._bind_on_first_take(serial, event_time)
+        else:  # uninstall —— 送修拆下, 序列号回库可再用于另一辆
+            if serial not in active:
+                raise ApiError(409, "not_on_bike",
+                               "该序列号当前不在本车上")
+            cur = self._get(
+                "SELECT * FROM install_events WHERE serial=? AND active=1 "
+                "AND event_type='install'", (serial,))
+            if event_time < cur["event_time"]:
+                raise ApiError(400, "bad_time",
+                               "拆下时间不得早于其安装时间")
+            eid = new_id()
+            self.conn.execute(
+                """INSERT INTO install_events
+                   (id, bike_id, serial, position, event_type, event_time,
+                    recorded_at, is_backfill, work_order_id, active)
+                   VALUES (?,?,?,?,?,?,?,?,?,1)""",
+                (eid, bike_id, serial, position, "uninstall", event_time,
+                 recorded_at, is_backfill, work_order_id))
+            # 关闭对应安装记录的 active 标记, 释放序列号
+            self.conn.execute(
+                "UPDATE install_events SET active=0 WHERE id=?",
+                (cur["id"],))
+            self.conn.execute(
+                "UPDATE serials SET status='in_stock' WHERE serial=?",
+                (serial,))
 
-            # 售出之后换件 -> 可识别的新车配置 (版本递增); 旧售时声明按版本保留
-            if bike["ever_sold"]:
-                self.conn.execute(
-                    "UPDATE bikes SET config_version=config_version+1, "
-                    "status='in_stock' WHERE id=?", (bike_id,))
-            self.conn.commit()
-            bike = self._get("SELECT * FROM bikes WHERE id=?", (bike_id,))
-            return self.bike_detail(bike_id)
+        # 售出之后换件 -> 可识别的新车配置 (版本递增); 旧售时声明按版本保留
+        if bike["ever_sold"]:
+            self.conn.execute(
+                "UPDATE bikes SET config_version=config_version+1, "
+                "status='in_stock' WHERE id=?", (bike_id,))
+        if guard is not None and event_type == "install":
+            # 安装会从可用库存拿走实物: 若其余未领料预约因此无法同时兑现,
+            # 本动作整体回滚(事务由外层 report_event/上层服务负责)。
+            guard.guard_after_stock_change()
+        return bike_id
 
     def _bind_on_first_take(self, serial: str, event_time: str) -> None:
         """首次实际取用须落在声明有效期内; 同一序列复用沿用首次凭据。"""
@@ -675,35 +706,52 @@ class Store:
 
     def scrap_serial(self, serial: str) -> dict:
         with self.lock:
-            srow = self._require("serials", serial, key="serial")
-            if srow["status"] == "installed":
-                raise ApiError(409, "serial_installed",
-                               "序列号仍在车上, 须先拆下才能报废")
-            self.conn.execute(
-                "UPDATE serials SET status='scrapped' WHERE serial=?",
-                (serial,))
-            self.conn.commit()
+            try:
+                srow = self._require("serials", serial, key="serial")
+                if srow["status"] == "installed":
+                    raise ApiError(409, "serial_installed",
+                                   "序列号仍在车上, 须先拆下才能报废")
+                if self.repair_guard is not None:
+                    # 已被预约承诺占用的实物不得报废; 普通在库件报废后还须保证
+                    # 其余未领料预约仍能同时兑现, 否则拒绝。
+                    self.repair_guard.guard_scrap_serial(serial)
+                self.conn.execute(
+                    "UPDATE serials SET status='scrapped' WHERE serial=?",
+                    (serial,))
+                if self.repair_guard is not None:
+                    self.repair_guard.guard_after_stock_change()
+                self.conn.commit()
+            except ApiError:
+                self.conn.rollback()
+                raise
         return {"serial": serial, "status": "scrapped"}
 
     def scrap_bike(self, bike_id: str) -> dict:
         with self.lock:
-            bike = self._require("bikes", bike_id)
-            if bike["status"] == "scrapped":
-                raise ApiError(409, "already_scrapped", "车辆已报废")
-            for r in self.conn.execute(
-                    "SELECT serial FROM install_events "
-                    "WHERE bike_id=? AND active=1 AND event_type='install'",
-                    (bike_id,)):
+            try:
+                bike = self._require("bikes", bike_id)
+                if bike["status"] == "scrapped":
+                    raise ApiError(409, "already_scrapped", "车辆已报废")
+                if self.repair_guard is not None:
+                    # 预约存续期间禁止报废预约车辆(未结束预约一律拦截)
+                    self.repair_guard.guard_scrap_bike(bike_id)
+                for r in self.conn.execute(
+                        "SELECT serial FROM install_events "
+                        "WHERE bike_id=? AND active=1 AND event_type='install'",
+                        (bike_id,)):
+                    self.conn.execute(
+                        "UPDATE serials SET status='in_stock' WHERE serial=?",
+                        (r["serial"],))
+                    self.conn.execute(
+                        "UPDATE install_events SET active=0 "
+                        "WHERE bike_id=? AND active=1 AND event_type='install'",
+                        (bike_id,))
                 self.conn.execute(
-                    "UPDATE serials SET status='in_stock' WHERE serial=?",
-                    (r["serial"],))
-                self.conn.execute(
-                    "UPDATE install_events SET active=0 "
-                    "WHERE bike_id=? AND active=1 AND event_type='install'",
-                    (bike_id,))
-            self.conn.execute(
-                "UPDATE bikes SET status='scrapped' WHERE id=?", (bike_id,))
-            self.conn.commit()
+                    "UPDATE bikes SET status='scrapped' WHERE id=?", (bike_id,))
+                self.conn.commit()
+            except ApiError:
+                self.conn.rollback()
+                raise
         return {"id": bike_id, "status": "scrapped"}
 
     # ------------------------------------------------------------- 证据判定
