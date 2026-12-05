@@ -164,14 +164,19 @@ CREATE TABLE IF NOT EXISTS certifications (
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str,
+                 details: dict | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.details = details
 
     def to_dict(self) -> dict[str, Any]:
-        return {"error": self.code, "message": self.message}
+        out = {"error": self.code, "message": self.message}
+        if self.details:
+            out["details"] = self.details
+        return out
 
 
 def now_iso() -> str:
@@ -203,6 +208,8 @@ class Store:
         # 备件保供预约守卫(AppointmentService 构造时注册)。为 None 时
         # 既有拆装/关单/报废入口行为与原实现完全一致。
         self.repair_guard = None
+        # 安全召回守卫(RecallService 构造时注册); 为 None 时无隔离约束。
+        self.recall = None
         self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -602,6 +609,11 @@ class Store:
                                "动作时间不在工单有效期内")
 
         if event_type == "install":
+            # 安全召回隔离优先于一切安装路径(含预约完工内部复用内核):
+            # 只要任一召回单仍要求隔离该实物, 普通安装/完工实装均不可用。
+            # 拆下(uninstall)不受此限, 且拆下不会解除召回隔离。
+            if self.recall is not None:
+                self.recall.guard_install(serial)
             if srow["status"] == "scrapped":
                 raise ApiError(409, "serial_scrapped",
                                "该序列号已报废, 不可继续使用")
@@ -707,24 +719,31 @@ class Store:
     def scrap_serial(self, serial: str) -> dict:
         with self.lock:
             try:
-                srow = self._require("serials", serial, key="serial")
-                if srow["status"] == "installed":
-                    raise ApiError(409, "serial_installed",
-                                   "序列号仍在车上, 须先拆下才能报废")
-                if self.repair_guard is not None:
-                    # 已被预约承诺占用的实物不得报废; 普通在库件报废后还须保证
-                    # 其余未领料预约仍能同时兑现, 否则拒绝。
-                    self.repair_guard.guard_scrap_serial(serial)
-                self.conn.execute(
-                    "UPDATE serials SET status='scrapped' WHERE serial=?",
-                    (serial,))
-                if self.repair_guard is not None:
-                    self.repair_guard.guard_after_stock_change()
+                self._scrap_serial_core(serial)
                 self.conn.commit()
             except ApiError:
                 self.conn.rollback()
                 raise
         return {"serial": serial, "status": "scrapped"}
+
+    def _scrap_serial_core(self, serial: str) -> None:
+        """实物报废领域规则本体; 不提交事务, 供召回报废处置在同事务复用。"""
+        srow = self._require("serials", serial, key="serial")
+        if srow["status"] == "installed":
+            raise ApiError(409, "serial_installed",
+                           "序列号仍在车上, 须先拆下才能报废")
+        if self.repair_guard is not None:
+            # 已被预约承诺占用的实物不得报废; 普通在库件报废后还须保证
+            # 其余未领料预约仍能同时兑现, 否则拒绝。
+            self.repair_guard.guard_scrap_serial(serial)
+        self.conn.execute(
+            "UPDATE serials SET status='scrapped' WHERE serial=?",
+            (serial,))
+        if self.repair_guard is not None:
+            self.repair_guard.guard_after_stock_change()
+        if self.recall is not None:
+            # 物理报废是终止处置: 收敛该实物在所有召回单下的隔离行。
+            self.recall.on_physical_scrapped(serial)
 
     def scrap_bike(self, bike_id: str) -> dict:
         with self.lock:

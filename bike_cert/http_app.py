@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 from .db import ApiError, Store
 from .warranty import WarrantyService
 from .appointment import AppointmentService
+from .recall import RecallService
 
 
 def _match(pattern: str, path: str) -> dict[str, str] | None:
@@ -65,6 +66,7 @@ class Handler(BaseHTTPRequestHandler):
 
             w: WarrantyService = self.server.warranty  # type: ignore[attr-defined]
             ap: AppointmentService = self.server.appointment  # type: ignore[attr-defined]
+            rc: RecallService = self.server.recall  # type: ignore[attr-defined]
 
             m = _match("/work-orders/{wid}/events", path)
             if m:
@@ -148,6 +150,39 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 return self._send(200, ap.get_appointment(m["aid"]))
 
+            # 安全召回: 查询
+            if path == "/recalls":
+                return self._send(200, rc.list_recalls())
+
+            if path == "/recall-bikes":
+                releasable = None
+                if "releasable" in q:
+                    releasable = q["releasable"].lower() in ("1", "true", "yes")
+                return self._send(200, rc.list_recall_bikes(
+                    q.get("recall_id"), q.get("bike_id"),
+                    q.get("dealer_id"), releasable))
+
+            # 兼容别名: /recalls/bikes 看板(须在 /recalls/{rid} 匹配之前)
+            if path == "/recalls/bikes":
+                releasable = None
+                if "releasable" in q:
+                    releasable = q["releasable"].lower() in ("1", "true", "yes")
+                return self._send(200, rc.list_recall_bikes(
+                    q.get("recall_id"), q.get("bike_id"),
+                    q.get("dealer_id"), releasable))
+
+            m = _match("/recalls/{rid}", path)
+            if m:
+                return self._send(200, rc.get_recall(m["rid"]))
+
+            m = _match("/bikes/{bike_id}/recall-status", path)
+            if m:
+                return self._send(200, rc.bike_status(m["bike_id"]))
+
+            m = _match("/bikes/{bike_id}/recall", path)
+            if m:
+                return self._send(200, rc.bike_status(m["bike_id"]))
+
             raise ApiError(404, "not_found", f"无此路径: {path}")
         except ApiError as e:
             self._send(e.status, e.to_dict())
@@ -162,6 +197,7 @@ class Handler(BaseHTTPRequestHandler):
             store: Store = self.server.store  # type: ignore[attr-defined]
             w: WarrantyService = self.server.warranty  # type: ignore[attr-defined]
             ap: AppointmentService = self.server.appointment  # type: ignore[attr-defined]
+            rc: RecallService = self.server.recall  # type: ignore[attr-defined]
             data = self._body()
 
             routes = {
@@ -187,6 +223,8 @@ class Handler(BaseHTTPRequestHandler):
                 "/repair/kits": lambda: ap.register_kit(data),
                 "/repair/appointments":
                     lambda: ap.confirm_appointment(data),
+                # 安全召回: 发布
+                "/recalls": lambda: rc.publish(data),
             }
             if path in routes:
                 result = routes[path]()
@@ -239,6 +277,79 @@ class Handler(BaseHTTPRequestHandler):
                                    f"未知预约动作: {action}")
                 return self._send(200, result)
 
+            # 安全召回: 追加范围
+            m = _match("/recalls/{rid}/append", path)
+            if m:
+                return self._send(200, rc.append(str(m["rid"]), data))
+
+            # 安全召回: 实物检测处置(合格解除本单隔离 / 报废终止)
+            m = _match("/recalls/{rid}/items/{serial}/inspect", path)
+            if m:
+                return self._send(200, rc.inspect_item(
+                    str(m["rid"]), str(m["serial"]), data))
+
+            m = _match("/recalls/{rid}/items/{serial}/scrap", path)
+            if m:
+                return self._send(200, rc.scrap_item(
+                    str(m["rid"]), str(m["serial"]), data))
+
+            m = _match("/recalls/{rid}/items/{serial}/resolve", path)
+            if m:
+                disposition = data.get("disposition")
+                if disposition == "passed" or data.get("passed") is True:
+                    result = rc.inspect_item(
+                        str(m["rid"]), str(m["serial"]), data)
+                elif disposition == "scrapped":
+                    result = rc.scrap_item(
+                        str(m["rid"]), str(m["serial"]), data)
+                else:
+                    raise ApiError(
+                        400, "bad_disposition",
+                        "disposition 仅支持 passed/scrapped")
+                return self._send(200, result)
+
+            # 安全召回: 车架复验合格提交
+            m = _match("/recalls/{rid}/reinspections", path)
+            if m:
+                return self._send(200, rc.submit_reinspection(
+                    str(m["rid"]), data))
+
+            # 安全召回: 交车放行(综合所有召回单)
+            m = _match("/bikes/{bike_id}/recall-release", path)
+            if m:
+                return self._send(200, rc.release_bike(
+                    str(m["bike_id"]), data))
+
+            # ---- 兼容路由别名(与上面的规范路由同一服务方法/同一幂等域) ----
+            m = _match("/bikes/{bike_id}/release", path)
+            if m:
+                return self._send(200, rc.release_bike(
+                    str(m["bike_id"]), data))
+
+            m = _match("/bikes/{bike_id}/recall-reinspections", path)
+            if m:
+                rid_alias = data.get("recall_id")
+                if not isinstance(rid_alias, str) or not rid_alias:
+                    raise ApiError(400, "missing_field",
+                                   "recall_id 必填(别名路由)")
+                return self._send(200, rc.submit_reinspection(
+                    rid_alias, data))
+
+            m = _match("/recalls/{rid}/serials/{serial}/inspect", path)
+            if m:
+                return self._send(200, rc.inspect_item(
+                    str(m["rid"]), str(m["serial"]), data))
+
+            m = _match("/recalls/{rid}/serials/{serial}/scrap", path)
+            if m:
+                return self._send(200, rc.scrap_item(
+                    str(m["rid"]), str(m["serial"]), data))
+
+            m = _match("/recalls/{rid}/inspections", path)
+            if m:
+                return self._send(200, rc.submit_reinspection(
+                    str(m["rid"]), data))
+
             raise ApiError(404, "not_found", f"无此路径: {path}")
         except ApiError as e:
             self._send(e.status, e.to_dict())
@@ -251,6 +362,9 @@ def build_server(db_path: str, port: int = 0) -> ThreadingHTTPServer:
     server.store = Store(db_path)  # type: ignore[attr-defined]
     server.warranty = WarrantyService(server.store)  # type: ignore[attr-defined]
     server.appointment = AppointmentService(server.store)  # type: ignore[attr-defined]
+    # 召回服务最后装配: 向 Store 注册隔离守卫, 并复用预约 CSP 做联动级联
+    server.recall = RecallService(  # type: ignore[attr-defined]
+        server.store, server.appointment)
     return server
 
 

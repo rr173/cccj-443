@@ -211,13 +211,18 @@ class AppointmentService:
             "SELECT serial FROM repair_serial_holds")}
 
     def _available_serials(self, held: set[str]) -> dict[str, list[str]]:
-        """当前可用于承诺分配的实物: 在库(in_stock)且未被已领预约占用。"""
+        """当前可用于承诺分配的实物: 在库(in_stock)、未被已领预约占用、
+        且未被任何召回单隔离(召回隔离优先于保供分配)。"""
         rows = self.conn.execute(
             "SELECT s.serial, s.batch_id FROM serials s "
             "WHERE s.status='in_stock' ORDER BY s.serial").fetchall()
+        isolated: set[str] = set()
+        recall = getattr(self.store, "recall", None)
+        if recall is not None:
+            isolated = recall.isolated_serials()
         avail: dict[str, list[str]] = {}
         for r in rows:
-            if r["serial"] in held:
+            if r["serial"] in held or r["serial"] in isolated:
                 continue
             avail.setdefault(r["batch_id"], []).append(r["serial"])
         return avail
@@ -631,6 +636,10 @@ class AppointmentService:
                         raise ApiError(
                             409, "serial_held_by_appointment",
                             f"序列号 {serial} 已被其他预约领走占用")
+                    recall = getattr(self.store, "recall", None)
+                    if recall is not None:
+                        recall.guard_serial_usable(
+                            serial, action="预约领料")
                     serial_rows[serial] = srow
 
                 # 合规性: 必须完整命中同一套经批准搭配
@@ -840,6 +849,12 @@ class AppointmentService:
             out["work_order"] = dict(wo) if wo else None
         else:
             out["work_order"] = None
+        # 安全召回对本预约的处置历史(撤销/保留及召回原因), 门店在原预约
+        # 详情即可查到; RecallService 未装配时为空数组(独立使用预约层)。
+        recall = getattr(self.store, "recall", None)
+        out["recall_effects"] = (
+            recall.appointment_effects(row["id"]) if recall is not None
+            else [])
         return out
 
     def get_appointment(self, aid: str) -> dict:

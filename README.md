@@ -15,6 +15,14 @@
 整套，到店后按开放工单领料并锁定实物，完工时原子完成整套拆旧装新并关单，
 未完工可取消并归还库存；既有拆装/关单/报废入口在预约存续期间不能绕过承诺。
 
+再之上新增了**安全召回**子系统：品牌发布/追加实物序列号召回后立即隔离
+待检件，按安装事件流追查所有曾装用且未报废的车辆（拆下/转装也追原车），
+实物检测合格只解除本召回单隔离、报废为终止处置；隔离件在安装/预约分配/
+领料/完工全链路禁用；召回同事务联动撤销受影响预约（已领料整单退整套、
+待领料按确认顺序贪心保留或撤销并保留原因）；车架复验引用已关工单并校验
+时间/范围/在装隔离，交车放行综合所有召回单的覆盖与车上隔离件给出拦截依据；
+全部写操作支持业务编号幂等、并发等价串行、重启续办。
+
 仅依赖 Python 3.11 标准库（`http.server` + `sqlite3`），可本地直接复跑。
 
 ## 快速开始
@@ -34,10 +42,15 @@ python3 -I scripts/demo_warranty.py
 python3 -I scripts/demo_appointment.py
 # 也可对已启动的服务跑: python3 -I scripts/demo_appointment.py --base-url http://127.0.0.1:8080
 
-# 5. 规则测试: 声明 41 项 + 保修结算 100 项 + 备件保供 80 项(真实 HTTP + 并发 + 重启)
+# 5. 规则测试: 声明 41 项 + 保修结算 100 项 + 备件保供 80 项 + 安全召回 139 项(真实 HTTP + 并发 + 重启)
 python3 -I tests/test_rules.py
 python3 -I tests/test_warranty.py
 python3 -I tests/test_appointment.py
+python3 -I tests/test_recall.py
+
+# 6. 安全召回全链路演示(发布/追加/隔离/预约联动撤销/实物处置/车架复验/放行/重启)
+python3 -I scripts/demo_recall.py
+# 也可对已启动的服务跑: python3 -I scripts/demo_recall.py --base-url http://127.0.0.1:8080
 ```
 
 ## 领域规则与实现对应
@@ -131,16 +144,19 @@ ratio         = recycled_mass / total_mass
 ## 目录结构
 
 ```
-bike_cert/db.py          数据访问层 + 声明/换件/发证全部领域规则(含预约守卫挂载点)
+bike_cert/db.py          数据访问层 + 声明/换件/发证全部领域规则(含预约/召回守卫挂载点)
 bike_cert/warranty.py    保修结算: 索赔校验、整数分分摊、结算单、回执与对账
 bike_cert/appointment.py 备件保供预约: 套件登记、保供可行性 CSP、领料/取消/完工与守卫
-bike_cert/http_app.py    标准库 HTTP 服务与路由(三套子系统共用)
+bike_cert/recall.py      安全召回: 召回单/追加追查、实物隔离处置、预约联动级联、车架复验与交车放行
+bike_cert/http_app.py    标准库 HTTP 服务与路由(四套子系统共用)
 tests/test_rules.py       声明链路 41 项端到端规则测试(真实 HTTP + 并发)
 tests/test_warranty.py    保修结算 100 项端到端测试(校验/分摊/单据/回执/并发/重启)
 tests/test_appointment.py 备件保供预约 80 项端到端测试(保供/混装/守卫/原子完工/并发/重启)
-scripts/demo.py           声明链路可复跑全链路演示
+tests/test_recall.py      安全召回 139 项端到端测试(立案/追查/隔离/预约级联/复验/放行/并发/重启)
+scripts/demo.py           声明链路可复跑全链路演示(需先启动服务)
 scripts/demo_warranty.py  保修结算可复跑全链路演示(可自启后端或连已有服务)
 scripts/demo_appointment.py 备件保供预约可复跑全链路演示(可自启后端或连已有服务)
+scripts/demo_recall.py    安全召回可复跑全链路演示(可自启后端或连已有服务, 含重启续办)
 ```
 
 ---
@@ -415,4 +431,235 @@ python3 -I scripts/demo_appointment.py   # 39 项演示断言, 含并发承诺/�
 python3 -I tests/test_rules.py           # 原声明链路 41 项不回归
 python3 -I tests/test_warranty.py        # 保修结算 100 项不回归
 ```
+
+---
+
+# 安全召回（Safety Recall）
+
+供应商发现一批零件可能损伤车架，调查期间还会追加序列号。本模块在同一
+HTTP 后端、同一 SQLite 库内加入安全召回子系统：品牌发布或追加召回范围后
+**立即隔离待检实物**，按完整安装事件流追查所有曾装用该件且未报废的车辆
+（零件已拆下或转装，原车仍要复验），列出各车受影响序列号与复验覆盖情况，
+并让门店明确知道哪些车还能交还车主。材料声明与保修账继续按原业务办理，
+原 221 项测试全部不回归；召回自带 139 项端到端测试与 46 项演示断言。
+
+## 业务规则与实现对应
+
+| 题目要求 | 实现方式 / 接口 |
+| --- | --- |
+| 每个召回单指定需检查的实物序列号，可追加；已登记序列号再次提交不重复立案 | `recall_items` 主键 `(recall_id, serial)`；`POST /recalls` 发布、`POST /recalls/{id}/append` 追加；已在本单登记的序列号进 `already_registered` 跳过，不重建范围行 |
+| 发布或追加含无效序列号时整笔拒绝 | 写入前先对全部序列号做存在性校验，任一不存在即 404 `serial_not_found`，事务回滚，不留召回单/明细/范围 |
+| 每次纳入新序列号，以当时已登记安装记录追查所有曾装用且未报废的车辆 | `_register_serials` 遍历该序列号全部 `install_events(event_type=install)`，按车去重建 `recall_bike_scopes`；`bikes.status='scrapped'` 的车排除 |
+| 即使零件已拆下或转装，原车也要复验 | 追查基于完整事件流而非当前在装快照：拆下后回库、转装到另一辆车，所有历史安装过的车都在范围（测试 B 节验证转装两件追两车） |
+| 查询列出各车受影响序列号及是否已通过该车复验 | `GET /recalls/{id}` 的 `bikes[].serials[]` 与 `GET /bikes/{id}/recall-status`、`GET /recall-bikes`；每序列号 `covered` 由 `recall_inspection_covered` 判定，附全部合格记录 |
+| 实物检测合格只解除该实物在本召回单下的隔离 | `POST /recalls/{rid}/items/{serial}/inspect` 只把本单 `recall_items.disposition` 置 `released`；全局隔离谓词是“存在任一 `isolated` 行”，故其他召回单仍隔离时 `globally_isolated=true` |
+| 实物报废可作为终止处置 | `POST /recalls/{rid}/items/{serial}/scrap` 复用既有报废内核（在装须先拆下、预约占用/保供守卫），置 `serials.status=scrapped` 并把该唯一实物在所有召回单下的隔离行收敛为 `scrapped`；既有 `POST /serials/{s}/scrap` 经 `on_physical_scrapped` 钩子同样收敛 |
+| 仍有任何召回单要求隔离的件，普通安装、预约分配、领料与完工都不能使用 | 全局 `isolated_serials()` 四件套拦截：`Store._report_event_core` 安装分支无条件调 `recall.guard_install`（预约完工复用同一内核，`bypass_guard` 也绕不过）；预约 CSP `_available_serials` 剔除隔离件；`pick_parts` 显式 `guard_serial_usable`；错误码 `recall_serial_isolated` 并带 `recall_ids` |
+| 拆下或退料也不能解除隔离 | `uninstall` 不接触召回状态；预约取消/召回级联删 `repair_serial_holds` 只还库存，`recall_items` 不变 |
+| 发布/追加不因既有预约缺货而失败 | 召回动作本身就是预约处置的驱动者：级联算法只撤销无法兑现的预约，从不因 CSP 无解而拒绝召回 |
+| 已领套件含新增隔离件时撤销整张预约并退回整套，未隔离件可重新使用，工单保持开放 | 级联第 1 步扫描 `picked` 预约的 `picked_serial`，命中隔离即删全部 `repair_serial_holds`（整套退回）、置预约 `cancelled` 并写召回原因与 `recall_appointment_effects(cancelled_picked)`；保留领料快照与 `work_order_id`，工单状态不动（仍 `open`） |
+| 剩余待领预约按原确认时间、预约编号升序逐张保留，本张与此前保留预约能同时取齐才保留，否则撤销本张并保留召回原因 | 级联第 2 步对 `reserved` 预约 `ORDER BY created_at ASC, id ASC` 贪心：累计 `AppointmentService._feasible(kept + [本张])`（CSP 已剔除隔离件与占用），可行则记 `retained`，不可行则置 `cancelled` + `cancelled_reserved` 与原因 |
+| 受影响门店可在原预约详情查到结果 | `GET /repair/appointments/{id}`（列表项同样）挂载 `recall_effects`（效果类型、受影响序列号、原因、时间、召回单 id），且被撤销预约的 `cancel_reason` 含召回单号与处置说明 |
+| 解除隔离后撤销的预约须重新办理 | 召回撤销把预约置终态 `cancelled`（部分唯一索引只覆盖 reserved/picked），隔离解除后同车可重新 `POST /repair/appointments` 并领料；演示第 9 节用检测合格的实物重新领料成功 |
+| 车架复验须引用本车已关闭工单，提交检查时间与本次覆盖的受影响序列号 | `POST /recalls/{rid}/reinspections`：校验工单存在、`bike_id` 一致、`status=closed`、时间在 `valid_from..valid_until` |
+| 检查时间不早于这些序列号被纳入该车召回范围的时间 | 逐序列号比较 `inspected_at >= recall_bike_scopes.included_at`（UTC 规范化字符串比较），否则 409 `inspection_before_inclusion` 并回传两边时间 |
+| 提交序列号必须确实属于该车在本召回单下的复验范围 | 逐序列号查 `(recall_id,bike_id,serial)` 范围行，缺失即 400 `serial_not_in_recall_scope`，整笔回滚 |
+| 不能有其中仍在隔离的件装在车上 | 被覆盖序列号中任一处于全局隔离且为该车当前 active 安装 → 409 `isolated_serial_still_mounted` |
+| 允许分次覆盖；后续追加只使新增未覆盖原因待复验，历史合格记录仍可查 | 复验记录与 `recall_inspection_covered` 明细只追加；覆盖判定是存在性；追加新序列号只插新范围行，旧记录与 `covered` 状态不变（测试 F/I 节验证） |
+| 交车放行以所有召回单复验结果为准 | `POST /bikes/{id}/recall-release` 调 `bike_status` 聚合全部召回单：任一范围序列号未覆盖 → `uncovered_scope`；车上任一当前在装件全局隔离 → `isolated_serial_mounted`；有拦截即 409 `recall_release_blocked`，`details.blocking_reasons` 给出结构化依据；通过则写 `recall_releases` 快照 |
+| 报废整车无需交车放行，回收零件仍受各自隔离约束 | 报废车调放行返回 409 `bike_scrapped`，状态视图 `release_required=false`；`POST /bikes/{id}/scrap` 只把在车件回库、清 active 事件，不碰召回行；回库的隔离件安装仍被拦（测试 G 节） |
+| 材料声明和保修账继续按原业务办理 | 召回层只新增表与守卫钩子，不改声明/保修路径；原 41+100 测试与三个演示全部复跑通过 |
+| 发布/追加/处置/复验/放行支持业务编号重试，重送返回原结果，同号异内容拒绝 | `recall_idempotency(scope,business_id)` 存请求 SHA256 与首响应；各写接口可选 `business_id`；同哈希回放原 JSON，异哈希 409 `idempotency_conflict`；`recall_orders.business_id`、复验/放行业务号部分唯一索引兜底 |
+| 召回范围、预约变化与实物可用性同时生效；与领料/实装并发等价于依次执行 | 全部写操作在 `Store.lock`（可重入 RLock）内、单 SQLite 事务完成；召回插范围/隔离行与预约级联撤销/效果行同提交；测试 H 节用屏障线程并发召回 vs 领料/实装/复验，断言最终状态必为某一串行序列的结果 |
+| 服务重启后可继续处理 | 所有表在同一 WAL SQLite 文件；测试 I 节关服后同库重建 `build_server`，校验召回/处置/覆盖/放行/预约效果/幂等回放完整，并重启后追加→复验→放行续办成功 |
+
+## 数据模型要点
+
+- `recall_orders`：召回单（`business_id` 可选幂等），含标题、原因、发布时间。
+- `recall_items`：`(recall_id, serial)` 主键；`disposition = isolated | released | scrapped`。
+  **全局隔离集** = 所有 `disposition='isolated'` 行的序列号并集；`released` 只影响本单。
+- `recall_bike_scopes`：`(recall_id, bike_id, serial)` 唯一的车架复验范围，
+  `included_at` 为纳入时刻（复验时间下界），`basis_event_id` 为追查依据的安装事件。
+- `recall_inspections` + `recall_inspection_covered`：车架复验合格记录与其
+  覆盖序列号明细（一对多，支持分次、多次、历史留存）。
+- `recall_releases`：交车放行记录与当时全量状态快照（追加召回后可再次放行）。
+- `recall_appointment_effects`：每次召回对每张预约的处置
+  （`cancelled_picked | cancelled_reserved | retained`）与受影响序列号、原因。
+- `recall_idempotency`：五类写动作的业务编号幂等表。
+
+### 预约联动级联算法（发布/追加同一事务内）
+
+```
+new_serials = 本次请求中首次登记到本召回单的序列号
+insert recall_items(isolated) + 追查建 recall_bike_scopes
+isolated = 所有召回单 isolated 行的序列号并集(含本次新增)
+
+1) for each appointment status='picked' (ORDER BY created_at,id):
+     hit = picked_serial ∩ isolated
+     if hit: DELETE repair_serial_holds(该预约)          # 整套退回
+             UPDATE appointment -> cancelled, cancel_reason=召回原因
+             insert effect cancelled_picked(hit)
+2) kept = []
+   for each appointment status='reserved' (ORDER BY created_at ASC, id ASC):
+     if AppointmentService._feasible(kept + [本张]):    # CSP 已剔除
+         kept.append(本张); insert effect retained
+     else:
+         UPDATE appointment -> cancelled, cancel_reason=召回原因
+         insert effect cancelled_reserved(new_serials)
+```
+
+CSP 复用备件预约的回溯求解：可用库存 = `serials.status='in_stock'` 且不在
+`repair_serial_holds` 且不在全局隔离集；因此“本张与此前保留预约同时取齐
+各自合规套件”由同一个确定性求解器判定。
+
+## 安全召回 HTTP 接口
+
+所有时间字段接受 ISO8601（`Z` 结尾 UTC）；金额无关本模块。写接口均支持
+可选 `"business_id"` 幂等。
+
+### 发布与追加
+
+| 方法 路径 | 说明 |
+| --- | --- |
+| `POST /recalls` | 发布召回 `{business_id?, title?, reason?, serials:[...]}`；无效序列号整笔 404；返回召回详情（含 `added_serials/already_registered/bike_cases_created/appointment_effects`） |
+| `POST /recalls/{rid}/append` | 追加 `{business_id?, reason?, serials:[...]}`；已登记跳过；有新序列号才触发级联 |
+| `GET /recalls` | 召回单列表（含计数与明细） |
+| `GET /recalls/{rid}` | 召回详情：实物处置、每辆受影响车的序列号覆盖/在装、预约效果 |
+
+### 实物检测处置
+
+| 方法 路径 | 说明 |
+| --- | --- |
+| `POST /recalls/{rid}/items/{serial}/inspect` | 实物检测合格 `{business_id?, note?}` → 本单该件 `released`，返回 `globally_isolated/isolated_under_recalls` |
+| `POST /recalls/{rid}/items/{serial}/scrap` | 实物报废终止 `{business_id?, note?}` → 报废实物并收敛全部召回单隔离行；在装件 409 `serial_installed` |
+| `POST /recalls/{rid}/items/{serial}/resolve` | 统一处置别名 `{disposition:"passed"|"scrapped"}`（也接受 `passed:true`） |
+
+### 车架复验与交车放行
+
+| 方法 路径 | 说明 |
+| --- | --- |
+| `POST /recalls/{rid}/reinspections` | 提交车架复验合格 `{business_id?, bike_id, work_order_id, inspected_at, serials:[...], note?}`；可分次覆盖 |
+| `POST /bikes/{bike_id}/recall-release` | 交车放行 `{business_id?, dealer_id?}`；有拦截 409 `recall_release_blocked` + `details.blocking_reasons`；通过返回放行记录与全量状态 |
+| `GET /bikes/{bike_id}/recall-status` | 单车跨所有召回单的复验/隔离/放行综合状态（`releasable`、`blocking_reasons`、`mounted_isolated_serials`、各召回单覆盖明细、门店、最近放行） |
+| `GET /recall-bikes?recall_id=&bike_id=&dealer_id=&releasable=true|false` | 门店召回看板：受影响车辆列表（待处理在前），可按召回单/车/门店/可放行过滤 |
+
+预约详情 `GET /repair/appointments/{id}` 与列表项新增 `recall_effects` 字段；
+被召回撤销的预约 `status=cancelled`、`cancel_reason` 为中文召回依据，
+已领料撤销的预约保留 `parts[].picked_serial` 快照且 `work_order.status=open`。
+
+### 一轮完整 curl 演练
+
+```bash
+# 服务: python3 -m bike_cert.http_app --port 8080 --db /tmp/bike.db
+B=http://127.0.0.1:8080
+
+# 0) 造数(供方/批/款型/整车/安装历史/门店/套件/预约)的完整脚本见
+#    scripts/demo_recall.py; 下面假设已拿到:
+#    $S 供方, $RB 召回批, $M 款型, $B0..$B4 车辆, $D 门店, $KIT 套件
+#    $R1..$R5 为召回批序列号(GET /batches/$RB/serials)
+
+# 1) 发布召回(含无效序列号会整笔 404, 什么都不写)
+curl -s $B/recalls -H 'Content-Type: application/json' -d '{
+  "business_id": "RCL-2026-001",
+  "title": "前接头裂纹安全召回",
+  "reason": "供应商发现该批前接头极端受力下可能损伤车架",
+  "serials": ["'$R1'", "'$R2'", "'$R3'", "'$R4'", "'$R5'"]}'
+# -> 返回 id(记为 $RID)、counts、bikes 追查结果、appointment_effects
+
+# 2) 调查期间追加序列号(已登记的 $R1 自动跳过, 不重复立案)
+curl -s $B/recalls/$RID/append -H 'Content-Type: application/json' -d '{
+  "business_id": "RCL-2026-001-ADD1",
+  "reason": "供应商追加同隐患批次",
+  "serials": ["'$R1'", "'$R6'"]}'
+
+# 3) 查询: 召回单下各车受影响序列号与复验覆盖; 门店看板
+curl -s $B/recalls/$RID | python3 -m json.tool
+curl -s "$B/recall-bikes?recall_id=$RID" | python3 -m json.tool
+curl -s "$B/recall-bikes?recall_id=$RID&releasable=true"   # 此刻通常为空
+
+# 4) 隔离立即生效: 隔离件不能安装/领料(返回 recall_serial_isolated)
+curl -s $B/events -H 'Content-Type: application/json' -d '{
+  "bike_id": "'$B3'", "serial": "'$R3'", "position": "front_joint"}'
+# 拆下允许, 但不解除隔离
+curl -s $B/events -H 'Content-Type: application/json' -d '{
+  "bike_id": "'$B0'", "serial": "'$R1'", "position": "front_joint",
+  "event_type": "uninstall"}'
+
+# 5) 门店在原预约详情查看召回联动结果(整单撤销/顺序保留 + 原因)
+curl -s $B/repair/appointments/$APPT_ID | python3 -m json.tool
+
+# 6) 实物检测处置: 合格只解除本召回单隔离
+curl -s $B/recalls/$RID/items/$R5/inspect -H 'Content-Type: application/json' -d '{
+  "business_id": "ITEM-PASS-R5", "note": "台架检测合格"}'
+# 实物报废终止(在装件须先经 /events 拆下)
+curl -s $B/recalls/$RID/items/$R4/scrap -H 'Content-Type: application/json' -d '{
+  "business_id": "ITEM-SCRAP-R4", "note": "裂纹报废"}'
+
+# 7) 车架复验: 先有一张本车已关闭工单(有效期覆盖检查时间)
+curl -s $B/work-orders -H 'Content-Type: application/json' -d '{
+  "bike_id": "'$B0'",
+  "valid_from": "2020-01-01T00:00:00Z", "valid_until": "2030-12-31T23:59:59Z"}'
+curl -s $B/work-orders/$WO0/close -X POST
+curl -s $B/recalls/$RID/reinspections -H 'Content-Type: application/json' -d '{
+  "business_id": "FRAME-B0-1",
+  "bike_id": "'$B0'", "work_order_id": "'$WO0'",
+  "inspected_at": "2027-03-01T10:00:00Z",
+  "serials": ["'$R1'"], "note": "车架焊缝检查无裂纹"}'
+# 可分次覆盖更多序列号; 时间早于纳入时刻/工单有效期、范围不符、
+# 被覆盖隔离件仍在车 -> 分别返回 inspection_before_inclusion /
+# work_order_not_effective / serial_not_in_recall_scope /
+# isolated_serial_still_mounted
+
+# 8) 交车放行(综合所有召回单; 拦截时 details.blocking_reasons 给依据)
+curl -s $B/bikes/$B0/recall-release -H 'Content-Type: application/json' -d '{
+  "business_id": "RELEASE-B0", "dealer_id": "'$D'"}'
+curl -s $B/bikes/$B2/recall-release -H 'Content-Type: application/json' -d '{}'
+# 409 recall_release_blocked:
+# {"error":"recall_release_blocked",
+#  "details":{"blocking_reasons":[
+#    {"code":"uncovered_scope","recall_id":"...","serials":["..."]},
+#    {"code":"isolated_serial_mounted","serials":["..."]}]}}
+
+# 9) 幂等重试: 同 business_id 同载荷原样返回首次结果; 异载荷 409
+curl -s $B/recalls -H 'Content-Type: application/json' -d '{...同一发布载荷...}'
+```
+
+一条命令复跑完整可断言链路（自动起临时后端，含并发与重启断言）：
+
+```bash
+python3 -I scripts/demo_recall.py            # 46 项演示断言
+python3 -I tests/test_recall.py              # 139 项规则测试, 退出码 0 即全绿
+```
+
+## 主要错误码（召回新增）
+
+| HTTP | error | 触发场景 |
+| --- | --- | --- |
+| 404 | `serial_not_found` | 发布/追加载荷含不存在的序列号（整笔拒绝） |
+| 404 | `recall_item_not_found` | 处置/查询的序列号不在该召回单登记范围 |
+| 400 | `bad_serial` / `missing_field` / `bad_time` | 序列号数组/时间字段非法 |
+| 400 | `serial_not_in_recall_scope` | 复验覆盖的序列号不属于该车在本召回单的范围 |
+| 400 | `work_order_mismatch` | 复验引用的工单不属于该车辆 |
+| 409 | `recall_serial_isolated` | 隔离件用于安装/领料（`details.recall_ids` 列出仍隔离的召回单） |
+| 409 | `recall_item_not_isolated` | 对已 released/scrapped 的实物再次处置（无幂等号时） |
+| 409 | `serial_installed` | 召回专用报废时实物仍在车上（须先拆下） |
+| 409 | `work_order_not_closed` / `work_order_not_effective` | 复验工单未关闭 / 检查时间不在有效期 |
+| 409 | `inspection_before_inclusion` | 检查时间早于序列号纳入该车召回范围的时间 |
+| 409 | `isolated_serial_still_mounted` | 本次覆盖的隔离件仍装在该车上 |
+| 409 | `recall_release_blocked` | 放行时仍有未覆盖原因或车上隔离件（`details.blocking_reasons`） |
+| 409 | `bike_scrapped` | 对已报废整车提交复验或放行（报废车无需放行） |
+| 409 | `idempotency_conflict` | 同一业务编号携带不同请求内容 |
+
+## 并发与持久化
+
+- 召回写操作与声明/保修/预约写操作共用 `Store.lock`（RLock）串行化，
+  每个动作一个 SQLite 事务；召回范围插入、隔离状态、预约级联撤销/效果
+  在**同一事务**提交，因此“召回范围、预约变化与实物可用性同时生效”。
+- 并发竞争（测试 H 节屏障线程）覆盖：召回发布 vs 预约领料（两种先后
+  顺序分别落到 `cancelled_picked` 或领料被拒 + `cancelled_reserved`，
+  不存在“已领料却装着隔离件”的矛盾态）、召回 vs 普通实装（先装则追查
+  标记在装，先发则安装被拒且无事件）、4 线程并发复验（4 条历史不丢）。
+- 全部新表在同一 WAL 数据库；测试 I 节关服后以同一 `--db` 重建
+  `build_server`，校验召回单/处置/范围覆盖/复验记录/放行快照/预约效果/
+  幂等表完整，并在重启后追加序列号、提交复验、放行续办。
 
