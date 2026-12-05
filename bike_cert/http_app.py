@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from .db import ApiError, Store
+from .warranty import WarrantyService
 
 
 def _match(pattern: str, path: str) -> dict[str, str] | None:
@@ -61,6 +62,40 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/health":
                 return self._send(200, {"status": "ok"})
 
+            w: WarrantyService = self.server.warranty  # type: ignore[attr-defined]
+
+            m = _match("/work-orders/{wid}/events", path)
+            if m:
+                return self._send(200, w.list_work_order_events(m["wid"]))
+
+            m = _match("/work-orders/{wid}", path)
+            if m:
+                return self._send(200, w.get_work_order(m["wid"]))
+
+            if path == "/warranty/group-rules":
+                return self._send(200, w.list_group_rules(q.get("month")))
+
+            if path == "/warranty/reconciliation":
+                return self._send(200, w.reconciliation(q.get("month")))
+
+            if path == "/warranty/claims":
+                return self._send(200, w.list_claims(
+                    q.get("month"), q.get("supplier_id"),
+                    q.get("dealer_id"), q.get("status")))
+
+            m = _match("/warranty/claims/{cid}", path)
+            if m:
+                return self._send(200, w.get_claim(m["cid"]))
+
+            if path == "/warranty/statements":
+                return self._send(200, w.list_statements(
+                    q.get("month"), q.get("payer_type"),
+                    q.get("payer_id"), q.get("status")))
+
+            m = _match("/warranty/statements/{sid}", path)
+            if m:
+                return self._send(200, w.get_statement(m["sid"]))
+
             m = _match("/bikes/{bike_id}", path)
             if m:
                 return self._send(200, store.bike_detail(m["bike_id"]))
@@ -107,6 +142,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path = urlparse(self.path).path
             store: Store = self.server.store  # type: ignore[attr-defined]
+            w: WarrantyService = self.server.warranty  # type: ignore[attr-defined]
             data = self._body()
 
             routes = {
@@ -123,10 +159,34 @@ class Handler(BaseHTTPRequestHandler):
                 "/events": lambda: store.report_event(data),
                 "/certifications":
                     lambda: store.request_certification(data),
+                # 保修结算
+                "/warranty/group-rules":
+                    lambda: w.register_group_rule(data),
+                "/warranty/claims": lambda: w.submit_claim(data),
+                "/warranty/statements": lambda: w.issue_statement(data),
             }
             if path in routes:
                 result = routes[path]()
                 return self._send(200, result)
+
+            m = _match("/warranty/claims/{cid}/{action}", path)
+            if m:
+                action = m["action"]
+                if action == "approve":
+                    result = w.approve_claim(m["cid"], data)
+                elif action == "correct":
+                    result = w.correct_claim(m["cid"], data)
+                elif action == "revoke":
+                    result = w.revoke_claim(m["cid"], data)
+                else:
+                    raise ApiError(404, "not_found",
+                                   f"未知索赔动作: {action}")
+                return self._send(200, result)
+
+            m = _match("/warranty/statement-lines/{lid}/receipts", path)
+            if m:
+                return self._send(
+                    200, w.register_receipt(m["lid"], data))
 
             m = _match("/work-orders/{wid}/close", path)
             if m:
@@ -150,6 +210,7 @@ class Handler(BaseHTTPRequestHandler):
 def build_server(db_path: str, port: int = 0) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.store = Store(db_path)  # type: ignore[attr-defined]
+    server.warranty = WarrantyService(server.store)  # type: ignore[attr-defined]
     return server
 
 
